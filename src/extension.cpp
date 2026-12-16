@@ -80,6 +80,9 @@ CThreadFastMutex									m_FrameSnapshotsWriteMutex;
 ConVar *g_sv_multiplayer_maxtempentities = CreateConVar("sv_multiplayer_maxtempentities", "64");
 ConVar *g_sv_ssf_fix_packedentity_leak = CreateConVar("sv_ssf_fix_packedentity_leak", "1", FCVAR_NONE, "Release the last sent packed entities on level change (fixes a memory leak in CFrameSnapshotManager::LevelChanged).");
 
+#if defined(_WIN32) && !defined(_WIN64)
+// Windows x86: CreateEmptySnapshot is __thiscall (callee pops its stack arguments), so the detour must
+// declare exactly the engine's arguments. Kept at ( int, int ) until the Windows binary is verified.
 DETOUR_DECL_MEMBER2(CFrameSnapshot__CreateEmptySnapshot, CFrameSnapshot *, int, tickcount, int, maxEntities )
 {
 	AUTO_LOCK(m_FrameSnapshotsWriteMutex);
@@ -88,6 +91,20 @@ DETOUR_DECL_MEMBER2(CFrameSnapshot__CreateEmptySnapshot, CFrameSnapshot *, int, 
 
 	return snap;
 }
+#else
+// CS:S 11345315 (2026-12-15) added a third argument (snapshot set, stored in the new snapshot):
+// CFrameSnapshotManager::CreateEmptySnapshot( int, int, unsigned int ). It must be forwarded, the
+// register that carries it (ecx on linux64) is clobbered by AUTO_LOCK before the original is called.
+// On builds that still take two arguments the extra one is ignored (caller-cleaned / register).
+DETOUR_DECL_MEMBER3(CFrameSnapshot__CreateEmptySnapshot, CFrameSnapshot *, int, tickcount, int, maxEntities, unsigned int, nSnapshotSet )
+{
+	AUTO_LOCK(m_FrameSnapshotsWriteMutex);
+	
+	CFrameSnapshot* snap = DETOUR_MEMBER_CALL(CFrameSnapshot__CreateEmptySnapshot)(tickcount, maxEntities, nSnapshotSet);
+
+	return snap;
+}
+#endif
 
 // Keep list building thread-safe
 // This lock was moved to to fix bug https://bugbait.valvesoftware.com/show_bug.cgi?id=53403
