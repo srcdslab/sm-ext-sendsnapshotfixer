@@ -42,6 +42,7 @@
 			"CFrameSnapshotManager__BuildSnapshotList"
 			{
 				"library"		"engine"
+				"linux"			"@_ZN21CFrameSnapshotManager17BuildSnapshotListEP14CFrameSnapshotS1_jR23CReferencedSnapshotList"
 				"linux64"		"@_ZN21CFrameSnapshotManager17BuildSnapshotListEP14CFrameSnapshotS1_jR23CReferencedSnapshotList"
 			}
 
