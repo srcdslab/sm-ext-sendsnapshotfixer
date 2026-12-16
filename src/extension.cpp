@@ -76,6 +76,13 @@ unsigned int g_nPackedLevelChanges = 0;
 // Mutex for m_FrameSnapshots array
 CThreadFastMutex									m_FrameSnapshotsWriteMutex;
 
+// CS:S 11345315 (2026-12-15) builds the temp entity snapshot list itself: WriteTempEntities calls
+// CFrameSnapshotManager::BuildSnapshotList, which walks m_FrameSnapshots under the engine's own
+// m_FrameSnapshotsWriteMutex and takes a reference on each snapshot (released through ReleaseReference).
+// When that function exists, the SSF lock around WriteTempEntities is redundant and only serializes
+// the send threads, so it is skipped. Older engines (or a platform without the gamedata key) keep it.
+bool g_bEngineBuildsSnapshotList = false;
+
 // ConVar *g_SvSSFLog = CreateConVar("sv_ssf_log", "0", FCVAR_NOTIFY, "Log ssf debug print statements.");
 ConVar *g_sv_multiplayer_maxtempentities = CreateConVar("sv_multiplayer_maxtempentities", "64");
 ConVar *g_sv_ssf_fix_packedentity_leak = CreateConVar("sv_ssf_fix_packedentity_leak", "1", FCVAR_NONE, "Release the last sent packed entities on level change (fixes a memory leak in CFrameSnapshotManager::LevelChanged).");
@@ -92,6 +99,12 @@ DETOUR_DECL_MEMBER2(CFrameSnapshot__CreateEmptySnapshot, CFrameSnapshot *, int, 
 	return snap;
 }
 #else
+// Still needed on CS:S 11345315: the engine now locks m_FrameSnapshotsWriteMutex only around the list
+// insert, but allocates the snapshot before it (CFrameSnapshot::s_Allocator, a CUtlMemoryPool without a
+// lock). With sv_parallel_sendsnapshot, CBaseClient::SendSnapshot -> OnRequestFullUpdate calls this from
+// the send threads while others free snapshots (ReleaseReference -> DeleteFrameSnapshot): SSF's mutex,
+// held here and in ReleaseReference, keeps those allocations and frees apart.
+//
 // CS:S 11345315 (2026-12-15) added a third argument (snapshot set, stored in the new snapshot):
 // CFrameSnapshotManager::CreateEmptySnapshot( int, int, unsigned int ). It must be forwarded, the
 // register that carries it (ecx on linux64) is clobbered by AUTO_LOCK before the original is called.
@@ -111,6 +124,9 @@ DETOUR_DECL_MEMBER3(CFrameSnapshot__CreateEmptySnapshot, CFrameSnapshot *, int, 
 // Crash in CFrameSnapshotManager::GetPackedEntity where a CBaseClient's m_pBaseline snapshot could be removed the CReferencedSnapshotList destructor 
 // for another client that is in WriteTempEntities
 
+// Kept with CreateEmptySnapshot: the free of the snapshot (DeleteFrameSnapshot) must be under the same
+// mutex as its allocation, see above. CS:S 11345315 also locks this function itself (engine mutex taken
+// after SSF's, no engine-locked function reaches an SSF detour, so the order never inverts).
 DETOUR_DECL_MEMBER0(CFrameSnapshot__ReleaseReference, void)
 {
 	AUTO_LOCK(m_FrameSnapshotsWriteMutex);
@@ -125,6 +141,12 @@ DETOUR_DECL_MEMBER5(CBaseServer__WriteTempEntities, void, CBaseClient *, client,
 		// send all unreliable temp entities between last and current frame
 		// send max 64 events in multi player, 255 in SP
 		ev_max = client->GetServer()->IsMultiplayer() ? g_sv_multiplayer_maxtempentities->GetInt() : 255;
+	}
+
+	if (g_bEngineBuildsSnapshotList)
+	{
+		DETOUR_MEMBER_CALL(CBaseServer__WriteTempEntities)(client, pCurrentSnapshot, pLastSnapshot, buf, ev_max);
+		return;
 	}
 
 	AUTO_LOCK(m_FrameSnapshotsWriteMutex);
@@ -240,6 +262,13 @@ bool SSF::SDK_OnLoad(char *error, size_t maxlen, bool late)
 	}
 
 	CDetourManager::Init(g_pSM->GetScriptingEngine(), g_pGameConf);
+
+	void *pBuildSnapshotList = NULL;
+	g_bEngineBuildsSnapshotList = g_pGameConf->GetMemSig("CFrameSnapshotManager__BuildSnapshotList", &pBuildSnapshotList) && pBuildSnapshotList;
+	if (g_bEngineBuildsSnapshotList)
+	{
+		smutils->LogMessage(myself, "Engine locks the temp entity snapshot list itself (BuildSnapshotList found): WriteTempEntities lock skipped.");
+	}
 
 	g_Detour_CBaseServer__WriteTempEntities = DETOUR_CREATE_MEMBER(CBaseServer__WriteTempEntities, "CBaseServer__WriteTempEntities");
 	if(!g_Detour_CBaseServer__WriteTempEntities)
