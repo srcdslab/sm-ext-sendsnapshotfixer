@@ -5,10 +5,11 @@ Usage:
     tests/verify_gamedata.py <css-ds-root>
     tests/verify_gamedata.py --engine32 bin/engine_srv.so --engine64 bin/linux64/engine_srv.so
 
-For every linux "@symbol" signature, checks that the symbol exists in the engine
-symbol table. For CFrameSnapshotManager__m_pPackedData, disassembles
-CFrameSnapshotManager::LevelChanged and checks that the offset it clears
-(MAX_EDICTS pointers) is the one declared in the gamedata.
+For every linux "@symbol" signature, checks that the symbol exists exactly once in
+the engine symbol table (i386 and x86_64 binaries alike). For
+CFrameSnapshotManager__m_pPackedData, disassembles CFrameSnapshotManager::LevelChanged
+and checks that the offset it clears (MAX_EDICTS pointers) is the one declared in
+the gamedata.
 
 Needs binutils (nm, objdump). Re-run it after every CS:S engine update.
 """
@@ -53,12 +54,13 @@ def parse_gamedata(path):
 
 def symbols(engine):
     res = subprocess.run(['nm', engine], capture_output=True, text=True, check=True)
-    syms = {}
+    syms, counts = {}, {}
     for line in res.stdout.splitlines():
         parts = line.split()
         if len(parts) == 3:
             syms[parts[2]] = int(parts[0], 16)
-    return syms
+            counts[parts[2]] = counts.get(parts[2], 0) + 1
+    return syms, counts
 
 
 def levelchanged_offset(engine, addr):
@@ -81,15 +83,18 @@ def levelchanged_offset(engine, addr):
 
 def check(engine, platform, gamedata):
     ok = True
-    syms = symbols(engine)
+    syms, counts = symbols(engine)
     print('== %s (%s)' % (engine, platform))
     for name, sig in sorted(gamedata['Signatures'].items()):
         value = sig.get(platform)
         if not value or not value.startswith('@'):
             continue
-        found = value[1:] in syms
+        matches = counts.get(value[1:], 0)
+        found = matches == 1
         ok &= found
-        print('  [%s] %-45s %s' % ('OK' if found else 'FAIL', name, value))
+        print('  [%s] %-45s %s (%d match%s%s)' % ('OK' if found else 'FAIL', name, value, matches,
+                                               '' if matches == 1 else 'es',
+                                               ' @ %#x' % syms[value[1:]] if matches == 1 else ''))
 
     declared = gamedata['Offsets'].get('CFrameSnapshotManager__m_pPackedData', {}).get(platform)
     if declared is not None:
